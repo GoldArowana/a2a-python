@@ -1,0 +1,117 @@
+diff --git a/src/a2a/client/base_client.py b/src/a2a/client/base_client.py
+index 9fe0e9f..918f7a8 100644
+--- a/src/a2a/client/base_client.py
++++ b/src/a2a/client/base_client.py
+@@ -94,10 +94,12 @@ class BaseClient(Client):
+         Yields:
+             An async iterator of `StreamResponse`
+         """
+-        self._apply_client_config(request)
++        configured_request = SendMessageRequest()
++        configured_request.CopyFrom(request)
++        self._apply_client_config(configured_request)
+         if not self._config.streaming or not self._card.capabilities.streaming:
+             response = await self._execute_with_interceptors(
+-                input_data=request,
++                input_data=configured_request,
+                 method='send_message',
+                 context=context,
+                 transport_call=lambda req, ctx: self._transport.send_message(
+@@ -122,7 +124,7 @@ class BaseClient(Client):
+         # soon as the caller stops iterating.
+         async with aclosing(
+             self._execute_stream_with_interceptors(
+-                input_data=request,
++                input_data=configured_request,
+                 method='send_message_streaming',
+                 context=context,
+                 transport_call=lambda req, ctx: (
+diff --git a/tests/client/test_base_client.py b/tests/client/test_base_client.py
+index a69d00a..2acb049 100644
+--- a/tests/client/test_base_client.py
++++ b/tests/client/test_base_client.py
+@@ -238,6 +238,44 @@ class TestClientTransport:
+             'application/json'
+         ]
+ 
++    @pytest.mark.asyncio
++    async def test_send_message_defaults_are_isolated_to_each_client(
++        self,
++        sample_agent_card: AgentCard,
++        mock_transport: AsyncMock,
++        sample_message: Message,
++    ) -> None:
++        mock_transport.send_message.return_value = SendMessageResponse(
++            message=sample_message
++        )
++        request = SendMessageRequest(message=sample_message)
++        for polling, mode in (
++            (True, 'text/plain'),
++            (False, 'application/json'),
++        ):
++            client = BaseClient(
++                card=sample_agent_card,
++                config=ClientConfig(
++                    streaming=False,
++                    polling=polling,
++                    accepted_output_modes=[mode],
++                ),
++                transport=mock_transport,
++                interceptors=[],
++            )
++            async for _ in client.send_message(request):
++                pass
++
++        first, second = (
++            call.args[0].configuration
++            for call in mock_transport.send_message.await_args_list
++        )
++        assert first.return_immediately
++        assert first.accepted_output_modes == ['text/plain']
++        assert not second.return_immediately
++        assert second.accepted_output_modes == ['application/json']
++        assert not request.HasField('configuration')
++
+     @pytest.mark.asyncio
+     async def test_send_message_callsite_config_overrides_streaming(
+         self,
+diff --git a/tests/integration/test_client_server_integration.py b/tests/integration/test_client_server_integration.py
+index 15c8bea..066991a 100644
+--- a/tests/integration/test_client_server_integration.py
++++ b/tests/integration/test_client_server_integration.py
+@@ -48,6 +48,7 @@ from a2a.types.a2a_pb2 import (
+     Message,
+     Part,
+     Role,
++    SendMessageConfiguration,
+     SendMessageRequest,
+     SubscribeToTaskRequest,
+     Task,
+@@ -431,7 +432,13 @@ async def test_client_sends_message_streaming(transport_setups) -> None:
+     assert task is not None
+     assert task.id == TASK_FROM_STREAM.id
+ 
+-    handler.on_message_send_stream.assert_called_once_with(params, ANY)
++    assert not params.HasField('configuration')
++    expected_on_wire = SendMessageRequest(
++        message=message_to_send, configuration=SendMessageConfiguration()
++    )
++    handler.on_message_send_stream.assert_called_once_with(
++        expected_on_wire, ANY
++    )
+ 
+     await client.close()
+ 
+@@ -460,7 +467,11 @@ async def test_client_sends_message_blocking(transport_setups) -> None:
+     task = event.task
+     assert task is not None
+     assert task.id == TASK_FROM_BLOCKING.id
+-    handler.on_message_send.assert_awaited_once_with(params, ANY)
++    assert not params.HasField('configuration')
++    expected_on_wire = SendMessageRequest(
++        message=message_to_send, configuration=SendMessageConfiguration()
++    )
++    handler.on_message_send.assert_awaited_once_with(expected_on_wire, ANY)
+ 
+     await client.close()
+ 

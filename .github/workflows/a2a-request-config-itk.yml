@@ -1,0 +1,119 @@
+name: A2A request configuration ITK comparison
+on:
+  push:
+    branches:
+      - codex-ci/a2a-request-config-itk-a9f3865f
+
+permissions:
+  contents: read
+
+jobs:
+  itk:
+    name: ITK ${{ matrix.revision }}
+    if: github.repository == 'GoldArowana/a2a-python'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [base, candidate]
+    env:
+      BASE_SHA: 211d13a58ea24978e53c5a8842ed0bcaf401c8be
+      BASE_TREE: 84b35d0a8141874062cef3a71d423ec83d5d959b
+      CANDIDATE_SHA: a9f3865f052d42a902e90471c027280b12a4135e
+      CANDIDATE_TREE: 0afaef8aa33de0b075ceb927eae35766694c7870
+      PATCH_SHA256: 74ea59f48b9a3b0cbf05a390d98d8c1726b37895cc9de9452d1864bd83b50997
+      COMMIT_OBJECT_SHA256: 7e49adaefa8dd2129eb56f8b2dec15fd7149eb5b2f9103ac06a76f1365bbae66
+      A2A_ITK_REVISION: 604239c697f03f9b1c012c918caf3bb543c8e4ed
+      ITK_SKIP_BUILD: '1'
+      ITK_RUN_TIMEOUT: '960'
+      VALIDATION_REVISION: ${{ matrix.revision }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the fork validation inputs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: validation
+          persist-credentials: false
+
+      - name: Check out the pinned upstream baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: a2aproject/a2a-python
+          ref: ${{ env.BASE_SHA }}
+          path: source
+          persist-credentials: false
+
+      - name: Verify exact SDK commit and tree
+        working-directory: source
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$BASE_TREE"
+          test -z "$(git status --porcelain)"
+          if [ "$VALIDATION_REVISION" = candidate ]; then
+            patch=../validation/.github/validation/a2a-request-config.patch
+            commit=../validation/.github/validation/a2a-request-config.commit
+            printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+            printf '%s  %s\n' "$COMMIT_OBJECT_SHA256" "$commit" | sha256sum --check
+            test "$(git hash-object -t commit "$commit")" = "$CANDIDATE_SHA"
+            git apply --check --index "$patch"
+            git apply --index "$patch"
+            git diff --cached --check
+            test "$(git write-tree)" = "$CANDIDATE_TREE"
+            git diff --exit-code
+            test "$(git hash-object -w -t commit "$commit")" = "$CANDIDATE_SHA"
+            test "$(git rev-parse "$CANDIDATE_SHA^")" = "$BASE_SHA"
+            test "$(git rev-parse "$CANDIDATE_SHA^{tree}")" = "$CANDIDATE_TREE"
+            git switch --detach "$CANDIDATE_SHA"
+            test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+            test -z "$(git status --porcelain)"
+          fi
+          printf 'itk_source %s %s %s\n' "$VALIDATION_REVISION" "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+
+      - name: Check out the same pinned ITK revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: a2aproject/a2a-itk
+          ref: ${{ env.A2A_ITK_REVISION }}
+          path: source/itk/a2a-itk
+          persist-credentials: false
+
+      - name: Verify the ITK revision and scenario manifest
+        run: |
+          test "$(git -C source/itk/a2a-itk rev-parse HEAD)" = "$A2A_ITK_REVISION"
+          printf 'itk_driver %s\n' "$A2A_ITK_REVISION"
+          sha256sum source/itk/a2a-itk/scenarios/traversal/pr.yaml
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          enable-cache: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: Build and load the official ITK service image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: source/itk/a2a-itk
+          tags: itk_service:latest
+          load: true
+          push: false
+
+      - name: Run the official SDK ITK command
+        working-directory: source/itk
+        run: |
+          status=0
+          bash run_itk.sh || status=$?
+          printf 'itk_exit %s %s\n' "$VALIDATION_REVISION" "$status"
+          exit "$status"
+
+      - name: Retain the scenario results
+        if: always() && hashFiles('source/itk/raw_results.json') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: a2a-itk-${{ matrix.revision }}
+          path: source/itk/raw_results.json
+          retention-days: 3

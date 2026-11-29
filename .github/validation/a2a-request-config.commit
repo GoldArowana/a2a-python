@@ -1,0 +1,6 @@
+tree 0afaef8aa33de0b075ceb927eae35766694c7870
+parent 211d13a58ea24978e53c5a8842ed0bcaf401c8be
+author Long Jin <27399349+GoldArowana@users.noreply.github.com> 1795934609 +0800
+committer Long Jin <27399349+GoldArowana@users.noreply.github.com> 1795934609 +0800
+
+fix(client): keep send-message defaults local to each request
