@@ -1,0 +1,134 @@
+name: A2A request configuration pre-commit
+on:
+  push:
+    branches:
+      - codex-ci/a2a-request-config-74ea59f4
+
+permissions:
+  contents: read
+
+jobs:
+  pre-commit:
+    if: github.repository == 'GoldArowana/a2a-python'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BASE_SHA: 211d13a58ea24978e53c5a8842ed0bcaf401c8be
+      BASE_TREE: 84b35d0a8141874062cef3a71d423ec83d5d959b
+      PATCH_SHA256: 74ea59f48b9a3b0cbf05a390d98d8c1726b37895cc9de9452d1864bd83b50997
+      PATCHED_TREE: 0afaef8aa33de0b075ceb927eae35766694c7870
+      UV_LOCK_SHA256: cf9b071ee406e5e2aabce1cbcbe486ccc91bc68d76c45946bb6daeb5834b1970
+      UV_PYTHON: '3.11'
+      POSTGRES_TEST_DSN: postgresql+asyncpg://a2a:a2a_password@localhost:5432/a2a_test
+      MYSQL_TEST_DSN: mysql+aiomysql://a2a:a2a_password@localhost:3306/a2a_test
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: a2a
+          POSTGRES_PASSWORD: a2a_password
+          POSTGRES_DB: a2a_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: a2a_test
+          MYSQL_USER: a2a
+          MYSQL_PASSWORD: a2a_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -u root -proot" --health-interval 10s --health-timeout 5s --health-retries 5
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      - name: Check out the fork validation inputs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: validation
+          persist-credentials: false
+
+      - name: Check out the pinned upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: a2aproject/a2a-python
+          ref: ${{ env.BASE_SHA }}
+          path: source
+          persist-credentials: false
+
+      - name: Install uv and the locked lint environment
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          python-version: '3.11'
+          enable-cache: false
+
+      - name: Verify source and install locked linters
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$BASE_TREE"
+          test -z "$(git status --porcelain)"
+          printf '%s  %s\n' "$UV_LOCK_SHA256" uv.lock | sha256sum --check
+          printf '%s  %s\n' "$PATCH_SHA256" ../validation/.github/validation/a2a-request-config.patch | sha256sum --check
+          uv --version
+          uv sync --locked --group httpx2
+          uv run --no-sync python --version
+
+      - name: Record upstream baseline lint
+        env:
+          UV_NO_SYNC: '1'
+        run: |
+          printf 'baseline_source a2aproject/a2a-python %s %s\n' "$BASE_SHA" "$BASE_TREE"
+          lint_status=0
+          ./scripts/lint.sh || lint_status=$?
+          printf 'baseline_lint_exit %s\n' "$lint_status"
+          git diff --name-only
+          git restore --staged --worktree :/
+          test "$(git write-tree)" = "$BASE_TREE"
+          git diff --exit-code
+
+      - name: Apply only the verified fixture
+        run: |
+          patch=../validation/.github/validation/a2a-request-config.patch
+          git apply --check --index "$patch"
+          git apply --index "$patch"
+          git diff --cached --check
+          test "$(git write-tree)" = "$PATCHED_TREE"
+          git diff --exit-code
+          printf 'patched_source a2aproject/a2a-python %s %s %s\n' "$BASE_SHA" "$PATCHED_TREE" "$PATCH_SHA256"
+
+      - name: Run the required checks in repository order
+        run: |
+          failed=0
+          run_check() {
+            local label="$1" status=0
+            shift
+            "$@" || status=$?
+            printf 'mandatory_check %s exit=%s\n' "$label" "$status"
+            if [ "$status" -ne 0 ]; then
+              failed=1
+            fi
+          }
+
+          run_check lint env UV_NO_SYNC=1 ./scripts/lint.sh
+          if ! git diff --exit-code; then
+            echo 'Lint changed tracked inputs; tests will still run against the exact staged fixture.'
+            failed=1
+            git restore --worktree :/
+          fi
+          test "$(git write-tree)" = "$PATCHED_TREE"
+
+          uv sync --locked
+          run_check pytest env UV_NO_SYNC=1 uv run pytest
+          run_check coverage env UV_NO_SYNC=1 uv run pytest --cov=src --cov-report=term-missing
+          run_check coverage_floor env UV_NO_SYNC=1 uv run coverage report --fail-under=88
+
+          git diff --exit-code
+          test "$(git write-tree)" = "$PATCHED_TREE"
+          printf 'mandatory_checks_exit %s\n' "$failed"
+          exit "$failed"
